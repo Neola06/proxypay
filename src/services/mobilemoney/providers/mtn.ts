@@ -23,20 +23,31 @@ export interface BatchPayoutResult {
 }
 
 export class MTNProvider {
-  private apiKey: string;
-  private apiSecret: string;
-  private subscriptionKey: string;
   private baseUrl = "https://sandbox.momodeveloper.mtn.com";
   private environment: string;
 
   constructor() {
-    this.apiKey = process.env.MTN_API_KEY || "";
-    this.apiSecret = process.env.MTN_API_SECRET || "";
-    this.subscriptionKey = process.env.MTN_SUBSCRIPTION_KEY || "";
     this.environment = process.env.MTN_TARGET_ENVIRONMENT || "sandbox";
     if (process.env.MTN_BASE_URL) {
       this.baseUrl = process.env.MTN_BASE_URL;
     }
+  }
+
+  // ------------------------------------------------------------------
+  // Credentials are read on demand from process.env and never stored in
+  // object fields, so they cannot leak through serialization or logs.
+  // ------------------------------------------------------------------
+
+  private get apiKey(): string {
+    return process.env.MTN_API_KEY || "";
+  }
+
+  private get apiSecret(): string {
+    return process.env.MTN_API_SECRET || "";
+  }
+
+  private get subscriptionKey(): string {
+    return process.env.MTN_SUBSCRIPTION_KEY || "";
   }
 
   private async getAccessToken(): Promise<string> {
