@@ -649,3 +649,132 @@ export function analyzeSchemaChange(
     nextVersion: bumpVersion(previousVersion, changes),
   };
 }
+
+// ---------------------------------------------------------------------------
+// Schema version negotiation & response adapters
+//
+// Providers can change their API response schema at any time. To stay backward
+// compatible during transitions this service:
+//
+//   1. Negotiates a schema version with the provider before requests (version
+//      endpoint query).
+//   2. Maps responses through a version-specific adapter so the rest of the
+//      app always sees a canonical shape.
+//   3. Supports multiple schema versions simultaneously by keying adapters on
+//      (provider, endpoint, version).
+// ---------------------------------------------------------------------------
+
+export interface SchemaAdapter<Input = unknown, Output = unknown> {
+  version: string;
+  /** Convert a provider response from `version` shape to the canonical app shape. */
+  adaptResponse(response: unknown): Output;
+  /** Convert an app request from canonical shape to `version` shape before sending. */
+  adaptRequest?(request: unknown): Input;
+  /** Optional content-negotiation hint: whether this adapter handles `response`. */
+  canHandle?(response: unknown): boolean;
+}
+
+export interface NegotiatedSchemaVersion {
+  provider: string;
+  endpoint: string;
+  version: string;
+  source: "negotiated" | "cached" | "baseline";
+}
+
+function adapterKey(provider: string, endpoint: string, version: string): string {
+  return `${provider}::${endpoint}::${version}`;
+}
+
+/** In-process registry of version-scoped schema adapters. */
+const schemaAdapters = new Map<string, SchemaAdapter>();
+
+/**
+ * Register an adapter for a specific provider/endpoint/version. Multiple
+ * versions can be registered side by side so transitional traffic can be
+ * routed to the adapter that matches the negotiated version.
+ */
+export function registerSchemaAdapter(
+  provider: string,
+  endpoint: string,
+  version: string,
+  adapter: SchemaAdapter,
+): void {
+  schemaAdapters.set(adapterKey(provider, endpoint, version), adapter);
+}
+
+export function getSchemaAdapter(
+  provider: string,
+  endpoint: string,
+  version: string,
+): SchemaAdapter | undefined {
+  return schemaAdapters.get(adapterKey(provider, endpoint, version));
+}
+
+/**
+ * Query the provider's schema version endpoint before making requests and
+ * negotiate the version to use. `fetchVersion` is injected so the function
+ * stays transport-agnostic and testable. On any failure it fails soft to the
+ * preferred version, then the baseline.
+ */
+export async function negotiateSchemaVersion(
+  provider: string,
+  endpoint: string,
+  versionEndpoint: string,
+  options: {
+    fetchVersion?: (url: string) => Promise<string | null>;
+    preferredVersion?: string;
+  } = {},
+): Promise<NegotiatedSchemaVersion> {
+  const { fetchVersion, preferredVersion } = options;
+  const fetcher = fetchVersion ?? defaultFetchVersion;
+
+  let negotiated: string | null = null;
+  let source: NegotiatedSchemaVersion["source"] = "baseline";
+
+  try {
+    const remote = await fetcher(versionEndpoint);
+    if (remote) {
+      negotiated = remote;
+      source = "negotiated";
+    }
+  } catch {
+    // Fail soft: fall through to preferred version / baseline.
+  }
+
+  if (!negotiated && preferredVersion) {
+    negotiated = preferredVersion;
+    source = "cached";
+  }
+
+  if (!negotiated) {
+    negotiated = BASE_VERSION;
+    source = "baseline";
+  }
+
+  return { provider, endpoint, version: negotiated, source };
+}
+
+async function defaultFetchVersion(url: string): Promise<string | null> {
+  const response = await fetch(url);
+  if (!response.ok) return null;
+  const data = (await response.json()) as { version?: string } | null;
+  return data?.version ?? null;
+}
+
+/**
+ * Map a provider response through the adapter registered for the negotiated
+ * version. Falls back to returning the response unchanged when no adapter is
+ * registered, so unknown/unversioned traffic keeps working gracefully.
+ */
+export function adaptSchemaResponse<Output = unknown>(
+  provider: string,
+  endpoint: string,
+  version: string,
+  response: unknown,
+): Output {
+  const adapter = getSchemaAdapter(provider, endpoint, version);
+  if (!adapter) {
+    return response as Output;
+  }
+  return adapter.adaptResponse(response) as Output;
+}
